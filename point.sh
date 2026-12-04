@@ -96,9 +96,9 @@ require_java() {
   command -v java >/dev/null 2>&1 || die "未找到 java，请先安装 JDK 25"
   local raw major
   raw="$(java -version 2>&1 | awk -F'"' '/version/ {print $2; exit}')"
-  major="${raw%%.*}"
-  [[ "$major" == "1" ]] && major="$(printf '%s' "$raw" | cut -d. -f2)"
-  if [[ -n "$major" && "$major" -lt 25 ]] 2>/dev/null; then
+  [[ "$raw" =~ ^([0-9]+) ]] || die "无法识别 Java 版本: $raw"
+  major="${BASH_REMATCH[1]}"
+  if (( 10#$major < 25 )); then
     die "需要 JDK 25+，当前为 $raw"
   fi
 }
@@ -107,7 +107,7 @@ detected_mode() {
   local pid
   pid="$(cat "$PID_FILE" 2>/dev/null || true)"
   [[ -n "$pid" ]] || return 0
-  if ps -p "$pid" -o command= 2>/dev/null | grep -q 'PointCloudApp'; then
+  if ps -ww -p "$pid" -o command= 2>/dev/null | grep -q 'PointCloudApp'; then
     printf 'cloud\n'
   else
     printf 'monolith\n'
@@ -118,7 +118,7 @@ detected_port() {
   local pid
   pid="$(cat "$PID_FILE" 2>/dev/null || true)"
   [[ -n "$pid" ]] || return 0
-  ps -p "$pid" -o command= 2>/dev/null \
+  ps -ww -p "$pid" -o command= 2>/dev/null \
     | sed -n 's/.*-DF2\.http\.server\.port=\([0-9][0-9]*\).*/\1/p' \
     | head -n 1
 }
@@ -127,7 +127,10 @@ is_running() {
   [[ -f "$PID_FILE" ]] || return 1
   local pid
   pid="$(cat "$PID_FILE" 2>/dev/null || true)"
-  [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null
+  [[ "$pid" =~ ^[1-9][0-9]*$ ]] || return 1
+  local command_line
+  command_line="$(ps -ww -p "$pid" -o command= 2>/dev/null)" || return 1
+  [[ " $command_line " =~ [[:space:]]com\.jujin\.point\.boot\.Point(Cloud)?App[[:space:]] ]]
 }
 
 health_url() {
@@ -135,11 +138,14 @@ health_url() {
   # startup wait (and `status`) uses the readiness probe — it aggregates the
   # application's CloudHealthContributor (database) and answers 503 while a
   # dependency is unreachable. /health/live only proves the process is up.
-  if [[ "$MODE" == "cloud" ]]; then
-    printf 'http://127.0.0.1:%s/health/ready\n' "$PORT"
-  else
-    printf 'http://127.0.0.1:%s/healthz\n' "$PORT"
-  fi
+  local host="${HOST:-127.0.0.1}" path=/healthz
+  case "$host" in
+    0.0.0.0) host=127.0.0.1 ;;
+    ::) host='[::1]' ;;
+    *:*) [[ "$host" == \[*\] ]] || host="[$host]" ;;
+  esac
+  [[ "$MODE" == cloud ]] && path=/health/ready
+  printf 'http://%s:%s%s\n' "$host" "$PORT" "$path"
 }
 
 http_ok() {
@@ -214,6 +220,7 @@ json_escape() {
 # Removes the generated secrets file (never an operator-supplied POINT_CONFIG).
 cleanup_runtime_config() {
   [[ -n "${RUNTIME_CONFIG:-}" && "$RUNTIME_CONFIG" != "${POINT_CONFIG:-}" ]] || return 0
+  [[ -z "$POINT_CONFIG" || ! "$RUNTIME_CONFIG" -ef "$POINT_CONFIG" ]] || return 0
   rm -f "$RUNTIME_CONFIG"
 }
 
@@ -235,23 +242,39 @@ write_runtime_config() {
   [[ -n "${STATIC_SERVICES:-}" ]] && entries+=("\"freeway.cloud.discovery.static.services\": \"$(json_escape "$STATIC_SERVICES")\"")
   [[ ${#entries[@]} -gt 0 ]] || return 1
 
-  mkdir -p "$(dirname "$path")"
-  (
-    umask 077
-    {
-      printf '{\n'
-      local i
-      for i in "${!entries[@]}"; do
-        printf '  %s' "${entries[$i]}"
-        [[ "$i" -lt $((${#entries[@]} - 1)) ]] && printf ','
-        printf '\n'
-      done
-      printf '}\n'
-    } > "$path"
-  )
-  chmod 600 "$path"
+  local temp
+  mkdir -p "$(dirname "$path")" || return 2
+  temp="$(mktemp "$path.XXXXXX")" || return 2
+  if ! {
+    printf '{\n'
+    local i
+    for i in "${!entries[@]}"; do
+      printf '  %s' "${entries[$i]}"
+      [[ "$i" -lt $((${#entries[@]} - 1)) ]] && printf ','
+      printf '\n'
+    done
+    printf '}\n'
+  } > "$temp"; then
+    rm -f "$temp"
+    return 2
+  fi
+  if [[ -d "$path" ]] || ! mv -f "$temp" "$path"; then
+    rm -f "$temp"
+    return 2
+  fi
   log "运行时配置写入 $path（0600）"
   return 0
+}
+
+validate_start() {
+  [[ "$PORT" =~ ^[0-9]{1,5}$ ]] && (( 10#$PORT >= 1 && 10#$PORT <= 65535 )) || die "无效端口: $PORT"
+  [[ "$MODE" == monolith || "$MODE" == cloud ]] || die "无效模式: $MODE"
+  JAR="$(find_jar)"
+  require_java
+  if [[ -n "$POINT_CONFIG" ]]; then
+    [[ -f "$POINT_CONFIG" && -r "$POINT_CONFIG" ]] || die "无法读取 POINT_CONFIG: $POINT_CONFIG"
+    [[ ! "$RUNTIME_CONFIG" -ef "$POINT_CONFIG" ]] || die "RUNTIME_CONFIG 必须与 POINT_CONFIG 使用不同文件"
+  fi
 }
 
 start_app() {
@@ -260,8 +283,8 @@ start_app() {
     status_app
     return 0
   fi
-  local jar; jar="$(find_jar)"
-  require_java
+  validate_start
+  local jar="$JAR"
   local -a java_opts=()
   if [[ -n "$JAVA_OPTS" ]]; then
     read -r -a java_opts <<< "$JAVA_OPTS"
@@ -293,6 +316,8 @@ start_app() {
   local generated=""
   if write_runtime_config "$RUNTIME_CONFIG"; then
     generated="$RUNTIME_CONFIG"
+  elif [[ $? != 1 ]]; then
+    die "无法写入运行时配置: $RUNTIME_CONFIG"
   fi
   if [[ -n "$generated" ]]; then
     config_file="${config_file:+$config_file,}$generated"
@@ -326,7 +351,8 @@ start_app() {
     exit "$rc"
   fi
 
-  : > "$LOG_FILE"
+  mkdir -p "$(dirname "$LOG_FILE")" "$(dirname "$PID_FILE")"
+  touch "$LOG_FILE"
   nohup java "${jvm_args[@]}" -cp "$jar" "$main" ${app_args[@]+"${app_args[@]}"} >> "$LOG_FILE" 2>&1 &
   local pid=$!
   printf '%s\n' "$pid" > "$PID_FILE"
@@ -355,6 +381,7 @@ start_app() {
   done
   warn "进程已启动，但健康检查未在 30 秒内通过: $url"
   warn "请查看 $LOG_FILE 或 logs/point.0.log"
+  return 1
 }
 
 stop_app() {
@@ -400,6 +427,7 @@ restart_app() {
     warn "当前运行的是 cloud 模式；未指定 --cloud，将按默认单机模式重启"
   fi
 
+  validate_start
   log "重启 point (mode=$MODE port=$PORT profile=$PROFILE)..."
   stop_app
   start_app
@@ -411,6 +439,9 @@ status_app() {
       local running_mode
       running_mode="$(detected_mode)"
       [[ -n "$running_mode" ]] && MODE="$running_mode"
+    fi
+    if [[ -z "${HOST:-}" ]]; then
+      HOST="$(ps -ww -p "$(cat "$PID_FILE")" -o command= | sed -n 's/.*-DF2\.http\.server\.host=\([^[:space:]]*\).*/\1/p')"
     fi
     if [[ "$PORT_EXPLICIT" == "0" ]]; then
       local running_port
@@ -431,6 +462,7 @@ status_app() {
       log "健康检查: OK ($url)"
     else
       warn "健康检查失败: $url"
+      return 1
     fi
   fi
   return 0
