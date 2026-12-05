@@ -23,8 +23,7 @@
             iconForType(m.type)
           }}
         </v-icon>
-        <span style="font-size: 13px; font-weight: 600; color: var(--paper-text)">{{ sender(m) }}</span>
-        <span style="font-size: 13px; color: var(--paper-text2)"> · {{ actionText(m) }}</span>
+        <span style="font-size: 13px; font-weight: 600; color: var(--paper-text)">{{ m.content || m.title }}</span>
         <span style="font-size: 12px; color: var(--paper-text2); margin-left: auto; flex-shrink: 0" class="ml-2">{{
           time(m.createTime)
         }}</span>
@@ -100,22 +99,23 @@
         </div>
       </div>
     </div>
-    <div v-if="filtered.length === 0 && !loading" class="text-center py-16" style="color: var(--paper-text2)">
+    <div v-if="filtered.length === 0 && !loading && !failed" class="text-center py-16" style="color: var(--paper-text2)">
       暂无通知
     </div>
     <v-progress-circular v-if="loading" indeterminate class="d-block mx-auto mt-8" color="var(--paper-accent)" />
-    <LoadMore :has-more="hasMore" :loading="loadingMore" @load-more="loadMore" />
+    <LoadMore :has-more="hasMore || failed" :loading="loadingMore" :label="failed ? '重试加载' : undefined" @load-more="loadMore" />
   </div>
 </template>
 
 <script setup lang="ts">
-import { ref, computed, onMounted, watch } from 'vue'
+import { ref, computed } from 'vue'
 import { useRouter } from 'vue-router'
 import { useAuthStore } from '@/stores/auth'
 import client from '@/api/client'
 import MentionTextarea from '@/components/MentionTextarea.vue'
 import type { Message } from '@/types'
 import LoadMore from '@/components/LoadMore.vue'
+import { usePagedList } from '@/composables/usePagedList'
 
 const router = useRouter()
 const auth = useAuthStore()
@@ -123,12 +123,10 @@ if (!auth.isLoggedIn) {
   router.replace('/login')
 }
 
-const messages = ref<Message[]>([])
-const loading = ref(true)
-const page = ref(1)
-const pageSize = 30
-const hasMore = ref(false)
-const loadingMore = ref(false)
+const { items: messages, loading, hasMore, loadingMore, failed, loadMore } = usePagedList<Message>(
+  () => auth.user?.id ? `/users/${auth.user.id}/messages` : null,
+)
+
 const replyId = ref(0)
 const replyText = ref('')
 const replying = ref(false)
@@ -140,47 +138,6 @@ const filtered = computed(() => {
   return messages.value.filter((m) => m.type === t)
 })
 
-onMounted(() => {
-  // auth.user is populated asynchronously by App.vue — wait for it before
-  // firing the messages request (avoiding /users/undefined/messages)
-  if (auth.user?.id) loadItems()
-  else waitForUser()
-})
-
-function waitForUser() {
-  const stop = watch(
-    () => auth.user?.id,
-    (id) => {
-      if (id) {
-        stop()
-        loadItems()
-      }
-    },
-  )
-}
-
-async function loadItems(reset = false) {
-  if (reset) page.value = 1
-  try {
-    const { data } = await client.get(`/users/${auth.user?.id}/messages`, { params: { page: page.value, pageSize } })
-    if (data.code === 0) {
-      const payload = data.data || {}
-      const items = payload.items || []
-      messages.value = page.value === 1 ? items : [...messages.value, ...items]
-      hasMore.value = (payload.items || []).length < (payload.total ?? 0)
-    }
-  } catch {
-    /* ignore */
-  }
-  loading.value = false
-}
-
-async function loadMore() {
-  page.value++
-  loadingMore.value = true
-  await loadItems()
-  loadingMore.value = false
-}
 async function markAllRead() {
   try {
     // Backend read-all endpoint — the old {ids: []} call was a no-op
@@ -221,10 +178,13 @@ function canOpen(m: Message): boolean {
 }
 
 function openEntity(m: Message) {
+  if (m.status === 0) {
+    client.post(`/users/${auth.user?.id}/messages/read`, { ids: [m.id] })
+      .then(({ data }) => { if (data.code === 0) m.status = 1 })
+      .catch(() => { /* Leave the message unread so the action can be retried. */ })
+  }
   const e = parseExtra(m)
   if (!e) return
-  if (m.status === 0) client.post(`/users/${auth.user?.id}/messages/read`, { ids: [m.id] }).catch(() => {})
-  m.status = 1
   const t = e.parentType || e.type
   const id = e.parentId || e.id
   // Deep-link to the exact comment when known: reply extras carry the new
@@ -243,20 +203,6 @@ function entityLabel(m: Message): string {
   return t === 'topic' ? '帖子' : t === 'article' ? '文章' : '用户'
 }
 
-function sender(m: Message): string {
-  const c = m.content || ''
-  const space = c.indexOf(' ')
-  return space > 0 ? c.substring(0, space) : m.fromId ? '用户' + m.fromId : '有人'
-}
-
-function actionText(m: Message): string {
-  if (m.type === 1) return '赞了你'
-  if (m.type === 2) return '关注了你'
-  if (m.type === 3) return '提到了你'
-  if (m.type === 4) return '收藏了你'
-  return m.title || '评论了你'
-}
-
 function canReply(m: Message): boolean {
   const e = parseExtra(m)
   if (!e) return false
@@ -270,19 +216,22 @@ function toggleReply(m: Message) {
 }
 
 async function doReply(m: Message) {
-  if (!replyText.value.trim()) return
+  const e = parseExtra(m)
+  if (!e || !replyText.value.trim() || replying.value) return
   replying.value = true
+  const draft = replyText.value
   try {
-    const e = parseExtra(m)
-    if (!e) return
     const t = e.parentType || e.type
     const id = e.parentId || e.id
     await client.post(`/${t}s/${id}/comments`, {
-      content: replyText.value,
+      content: draft,
       contentType: 'markdown',
+      quoteId: Number(e.type === 'comment' ? e.id : e.commentId) || 0,
     })
-    replyText.value = ''
-    replyId.value = 0
+    if (replyId.value === m.id && replyText.value === draft) {
+      replyText.value = ''
+      replyId.value = 0
+    }
   } catch {
     /* ignore */
   }
