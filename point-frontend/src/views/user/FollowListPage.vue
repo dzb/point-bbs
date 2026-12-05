@@ -24,56 +24,29 @@
         </div>
       </div>
     </div>
-    <div v-if="users.length === 0 && !loading" class="text-center py-16" style="color: var(--paper-text2)">还没有</div>
+    <div v-if="users.length === 0 && !loading && !failed" class="text-center py-16" style="color: var(--paper-text2)">还没有</div>
     <v-progress-circular v-if="loading" indeterminate class="d-block mx-auto mt-8" color="var(--paper-accent)" />
-    <LoadMore :has-more="hasMore" :loading="loadingMore" @load-more="loadMore" />
+    <LoadMore :has-more="hasMore || failed" :loading="loadingMore" :label="failed ? '重试加载' : undefined" @load-more="loadMore" />
   </div>
 </template>
 
 <script setup lang="ts">
-import { ref, computed, onMounted } from 'vue'
+import { computed } from 'vue'
+import type { UserInfo } from '@/types'
 import { useRoute, useRouter } from 'vue-router'
-import client from '@/api/client'
 import UserAvatar from '@/components/UserAvatar.vue'
 import BackButton from '@/components/BackButton.vue'
 import LoadMore from '@/components/LoadMore.vue'
+import { usePagedList } from '@/composables/usePagedList'
 
 const route = useRoute()
 const router = useRouter()
 const kind = computed(() => (route.path.endsWith('/followers') ? 'followers' : 'following'))
 
-const users = ref<any[]>([])
-const loading = ref(true)
-const page = ref(1)
-const pageSize = 30
-const hasMore = ref(false)
-const loadingMore = ref(false)
+const { items: users, loading, hasMore, loadingMore, failed, loadMore } = usePagedList<UserInfo>(
+  () => `/users/${route.params.id}/${kind.value}`,
+)
 
-onMounted(() => loadItems())
-
-async function loadItems(reset = false) {
-  if (reset) page.value = 1
-  const id = route.params.id as string
-  try {
-    const { data } = await client.get(`/users/${id}/${kind.value}`, { params: { page: page.value, pageSize } })
-    if (data.code === 0) {
-      const payload = data.data || {}
-      const items = payload.items || []
-      users.value = page.value === 1 ? items : [...users.value, ...items]
-      hasMore.value = (payload.items || []).length < (payload.total ?? 0)
-    }
-  } catch {
-    /* ignore */
-  }
-  loading.value = false
-}
-
-function loadMore() {
-  page.value++
-  loadingMore.value = true
-  loadItems()
-  loadingMore.value = false
-}
 function goUser(id: number) {
   router.push(`/users/${id}`)
 }
